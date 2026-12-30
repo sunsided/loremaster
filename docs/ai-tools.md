@@ -25,6 +25,8 @@ loremaster serve examples/lighthouse
 
 The binary from crates.io contains the web editor (the feature `embed-ui`). `loremaster serve` serves it at `http://127.0.0.1:4710/` and opens it in the browser.
 
+The editor opens the story in `<project-folder>` and saves each change into that folder. There is no copy in the browser. When another program changes the files, the editor shows the change after about two seconds, and the game continues. If a file changed on disk while you edit a text in it, the editor does not overwrite it: it tells you that the change is not saved. Images and sounds come from the folder too. If you select another story, that browser tab keeps it; "Open the story of loremaster serve" goes back.
+
 In a git checkout, build the editor into the binary with `task build:local`:
 
 ```sh
@@ -256,6 +258,9 @@ To play a proposal before you accept it, use `session_start` with `proposal`.
 | `GET /jobs/<id>` | Gives one job, with its status, events, result and proposals. |
 | `POST /jobs/<id>/cancel` | Stops a running job. |
 | `GET /health` | Gives `{ "loremaster": "<version>", "ui": true }`. The editor uses it to find the server. |
+| `GET /story` | Gives the story in the project folder: `{ "id": "served-...", "files": [{ "path": "...", "text": "..." }] }`. The `id` is the same each time you serve the same folder. The editor opens this story first. |
+| `POST /story/files` | Saves changes into the project folder. The body is `{ "id": "served-...", "changes": [{ "path": "...", "text": "...", "base": "..." }] }`. `text` is the new text, or `null` to remove the file. `base` is the text before the change, or `null` for a new file. When a file on disk is not the same as `base`, or `id` is another story, the server writes nothing and the reply has status 409. Only `.yaml` and `.yml` files in the folder are possible. |
+| `GET /story/media/<path>` | Gives an image or a sound of the story, for example `/story/media/assets/bell.wav`. |
 | `GET /story/events` | Live reload for a running game: a Server-Sent Events stream. An event `files` has all story files as `[{ "path": "...", "text": "..." }]`, once at the start and again after each change. An event `story-error` has `{ "error": "..." }` when the folder cannot be read. The server reads the folder twice a second. At most 8 streams are open at once; one more gets status 503. |
 | `POST /bootstrap` | Starts a new story from an idea. The body is `{ "title": "...", "idea": "...", "rooms": 3 }`; `title`, `rooms` and `model` are optional. The server writes the new story (the same files as `loremaster new`), then starts a `seed_story` job. The reply is `{ "id": "j1" }` with status 202. When the folder has a story, the reply has status 409. |
 

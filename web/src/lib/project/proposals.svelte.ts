@@ -3,6 +3,7 @@
 // proposal to its own working copy. Then it tells the server, so the server drops the proposal.
 
 import type { ReviewFinding } from '#lib/design/types.ts';
+import type { SourceFile } from '#lib/engine/types.ts';
 import { keepLines } from './yaml-edit.ts';
 import type { Workspace } from './workspace.svelte.ts';
 
@@ -31,6 +32,40 @@ export async function findServer(linkHosted: boolean): Promise<string | null> {
 		}
 	}
 	return null;
+}
+
+/** The story in the folder of `loremaster serve`. */
+export interface ServedStory {
+	/** The working copy name, different for each folder. */
+	id: string;
+	files: SourceFile[];
+}
+
+/** The story of the server that this page comes from. Null for any other page, when the server does not answer, and when the folder has no story yet. */
+export async function servedStory(): Promise<ServedStory | null> {
+	if (!localPage()) return null;
+	try {
+		const res = await fetch(`${location.origin}/api/story`);
+		// The dev server answers with the app page: then `json` throws.
+		const story = res.ok ? ((await res.json()) as ServedStory) : null;
+		return story?.files.length ? story : null;
+	} catch {
+		return null;
+	}
+}
+
+/** Save changes into the folder of `loremaster serve`. `base` is the text before the change. Returns a problem text when nothing was saved. */
+export async function saveServed(id: string, changes: { path: string; text: string | null; base: string | null }[]): Promise<string | null> {
+	try {
+		const res = await fetch(`${location.origin}/api/story/files`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ id, changes })
+		});
+		return res.ok ? null : ((await res.json()) as { error: string }).error;
+	} catch {
+		return 'loremaster serve does not answer.';
+	}
 }
 
 export interface ProposalFragment {
@@ -337,7 +372,7 @@ export class AiLink {
 		const problems = await workspace.changeMany(changes);
 		if (problems?.length) return problems.map((p) => p.message).join(' ');
 		try {
-			await this.#post(`/proposals/${view.id}/accept`, serverWrites ? {} : { applied: true });
+			await this.#post(`/proposals/${view.id}/accept`, serverWrites && workspace.project.storage !== 'server' ? {} : { applied: true });
 		} catch {
 			// The change is in the files; the server drops the proposal at its next look, or the author rejects it there.
 		}

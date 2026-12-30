@@ -50,4 +50,4 @@ pub use quality::{
 pub use scaffold::{SCAFFOLD_RELOAD_ROLLS, START_TEXT, scaffold};
 
 #[cfg(not(target_family = "wasm"))]
-pub use load::{missing_asset_files, read_dir};
+pub use load::{missing_asset_files, read_dir, safe_asset_path};

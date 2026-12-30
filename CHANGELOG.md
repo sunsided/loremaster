@@ -12,6 +12,12 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The proj
 
 - Live reload for web builds (#267). `loremaster serve` has `GET /story/events`, a Server-Sent Events stream: an event `files` with all story files, at the start and after each change. A wasm game listens and reloads with `Session.reload(files)` (JavaScript) or `LiveStory::apply(files)` plus `Session::reload` (Rust). `LiveStory` now builds on `wasm32`; there it has `apply` but not `poll`. Saves in the web editor reach the game this way when the editor has the folder linked.
 
+### Fixed
+
+- The editor of `loremaster serve <project-folder>` opens the story in that folder. Before, it opened the last story of the browser, or the lighthouse example. The new endpoint `GET /story` gives the served files.
+- The editor saves the served story into its folder in all browsers (`POST /story/files`), and follows changes that other programs make there. A file that changed on disk in the meantime is not overwritten. "Create and draft with AI" on an empty served folder works in that folder too.
+- Images and sounds of the served story show in the editor (`GET /story/media/<path>`).
+
 ## [0.4.0] - 2026-11-09
 
 ### Upgrading from 0.3

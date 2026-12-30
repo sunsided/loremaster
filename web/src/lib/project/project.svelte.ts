@@ -7,6 +7,8 @@ import { readFragment, type FragmentData } from './yaml-edit.ts';
 
 /** Where the changes go. */
 export type Storage =
+	/** In the folder of `loremaster serve`. The browser keeps no copy. */
+	| 'server'
 	/** In the working copy of the browser (OPFS). */
 	| 'browser'
 	/** In the working copy and in a linked folder on disk. */
@@ -27,6 +29,10 @@ export class Project {
 	storage = $state<Storage>('memory');
 	/** The name of the linked folder. */
 	folderName = $state<string | null>(null);
+	/** Why the last save into the folder of `loremaster serve` failed. */
+	saveProblem = $state<string | null>(null);
+	/** Why the editor does not show the files that are in the folder of `loremaster serve` now. */
+	syncProblem = $state<string | null>(null);
 	/** True when the files differ from the bundled example. */
 	edited = $state(false);
 	#folder: FileSystemDirectoryHandle | null = null;
@@ -54,6 +60,14 @@ export class Project {
 			p.storage = (await store.folderAccess(folder, false)) ? 'folder' : 'folder-locked';
 			if (p.storage === 'folder') p.files = await store.readFolder(folder);
 		}
+		return p;
+	}
+
+	/** Open the story of `loremaster serve`. */
+	static served(name: string, files: SourceFile[]): Project {
+		const p = new Project(name, files);
+		p.files = files;
+		p.storage = 'server';
 		return p;
 	}
 
@@ -87,6 +101,8 @@ export class Project {
 	/** Keep a changed file: in memory, in the working copy and in the linked folder. */
 	async write(path: string, text: string) {
 		this.files = this.withFile(path, text);
+		// `Workspace.changeMany` saved it already, all files of a change in one request.
+		if (this.storage === 'server') return;
 		this.edited = !same(this.files, this.#bundled);
 		if (this.storage !== 'memory') {
 			if (this.#hasCopy) await store.saveWorkingFile(this.name, path, text);
@@ -98,6 +114,7 @@ export class Project {
 	/** Remove a file: from memory, from the working copy and from the linked folder. */
 	async remove(path: string) {
 		this.files = this.files.filter((f) => f.path !== path);
+		if (this.storage === 'server') return;
 		this.edited = !same(this.files, this.#bundled);
 		if (this.storage !== 'memory') {
 			if (this.#hasCopy) await store.removeWorkingFile(this.name, path);
@@ -169,7 +186,7 @@ export class Project {
 	}
 }
 
-function same(a: SourceFile[], b: SourceFile[]): boolean {
+export function same(a: SourceFile[], b: SourceFile[]): boolean {
 	if (a.length !== b.length) return false;
 	const byPath = new Map(b.map((f) => [f.path, f.text]));
 	return a.every((f) => byPath.get(f.path) === f.text);
