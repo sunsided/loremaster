@@ -16,6 +16,7 @@ The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The proj
 
 - The editor of `loremaster serve <project-folder>` opens the story in that folder. Before, it opened the last story of the browser, or the lighthouse example. The new endpoint `GET /story` gives the served files.
 - The editor saves the served story into its folder in all browsers (`POST /story/files`), and follows changes that other programs make there. A file that changed on disk in the meantime is not overwritten. "Create and draft with AI" on an empty served folder works in that folder too.
+- A long list of things in a room, or of answers in a talk, no longer pushes the story text off the screen in the web player. The list scrolls.
 - Images and sounds of the served story show in the editor (`GET /story/media/<path>`).
 
 ## [0.4.0] - 2026-11-09

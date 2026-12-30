@@ -287,6 +287,18 @@
 	.hint {
 		color: var(--color-text-muted);
 	}
+	/* From 900px (--bp-stack) the player is as high as the window: a long list scrolls in itself, so that it
+	   does not push the story text away. Below that, the page scrolls. The padding keeps the focus rings visible. */
+	@media (min-width: 901px) {
+		.reach,
+		.choices {
+			box-sizing: border-box;
+			max-height: 25dvh;
+			padding: var(--space-1);
+			overflow-y: auto;
+			scrollbar-width: thin;
+		}
+	}
 	/* Narrow: the verbs over the things, three columns. */
 	@media (max-width: 719px) {
 		.verb-bar {
