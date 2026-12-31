@@ -434,24 +434,70 @@ impl Server {
         }
         let mut touched = Vec::new();
         for f in &p.files {
-            let path = self.root.join(&f.path);
-            if let Some(dir) = path.parent() {
-                std::fs::create_dir_all(dir).map_err(|e| Refusal::Io(e.to_string()))?;
-            }
-            std::fs::write(&path, &f.text).map_err(|e| Refusal::Io(format!("{}: {e}", f.path)))?;
+            self.write_file(&f.path, &f.text)?;
             touched.push(f.path.clone());
         }
         for d in &p.delete {
-            match std::fs::remove_file(self.root.join(d)) {
-                Ok(()) => touched.push(d.clone()),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(Refusal::Io(format!("{d}: {e}"))),
+            if self.remove_file(d)? {
+                touched.push(d.clone());
             }
         }
         self.ws.remove_proposal(id);
         self.save_proposals();
         self.refresh();
         Ok(touched)
+    }
+
+    fn write_file(&self, path: &str, text: &str) -> Result<(), Refusal> {
+        let full = self.root.join(path);
+        if let Some(dir) = full.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| Refusal::Io(e.to_string()))?;
+        }
+        std::fs::write(&full, text).map_err(|e| Refusal::Io(format!("{path}: {e}")))
+    }
+
+    /// False when there was no such file.
+    fn remove_file(&self, path: &str) -> Result<bool, Refusal> {
+        match std::fs::remove_file(self.root.join(path)) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(Refusal::Io(format!("{path}: {e}"))),
+        }
+    }
+
+    /// Save edits of the editor into the project folder. All changes are checked
+    /// before the first write: a path that is no story file, or a file that is not
+    /// as the editor knew it (`base`), refuses the whole save.
+    pub fn save(&mut self, changes: &[FileEdit]) -> Result<(), Refusal> {
+        for c in changes {
+            let yaml = Path::new(&c.path)
+                .extension()
+                .is_some_and(|e| e == "yaml" || e == "yml");
+            if !yaml || !loremaster_project::safe_asset_path(&c.path) {
+                return Err(Refusal::Conflict(format!("`{}` is no story file.", c.path)));
+            }
+            let now = match std::fs::read_to_string(self.root.join(&c.path)) {
+                Ok(text) => Some(text),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) => return Err(Refusal::Io(format!("{}: {e}", c.path))),
+            };
+            if now != c.base && now != c.text {
+                return Err(Refusal::Conflict(format!(
+                    "{} changed on disk after you opened it. Copy your text, close the text field and try again.",
+                    c.path
+                )));
+            }
+        }
+        for c in changes {
+            match &c.text {
+                Some(text) => self.write_file(&c.path, text)?,
+                None => {
+                    self.remove_file(&c.path)?;
+                }
+            }
+        }
+        self.refresh();
+        Ok(())
     }
 
     /// Write a new story with this title: `story.yaml` and `rooms/start.yaml`.
@@ -466,11 +512,7 @@ impl Server {
         }
         let mut written = Vec::new();
         for f in loremaster_project::scaffold(title) {
-            let path = self.root.join(&f.path);
-            if let Some(dir) = path.parent() {
-                std::fs::create_dir_all(dir).map_err(|e| Refusal::Io(e.to_string()))?;
-            }
-            std::fs::write(&path, &f.text).map_err(|e| Refusal::Io(format!("{}: {e}", f.path)))?;
+            self.write_file(&f.path, &f.text)?;
             written.push(f.path);
         }
         self.refresh();
@@ -570,7 +612,18 @@ pub(crate) fn read_sorted(root: &Path) -> io::Result<Vec<loremaster_project::Sou
     Ok(files)
 }
 
-/// Why `accept` or `reject` did not run.
+/// One file that the editor saves.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct FileEdit {
+    pub path: String,
+    /// The new text; `null` removes the file. The field must be there, so that a bad request removes nothing.
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
+    pub text: Option<String>,
+    /// The text that the editor started from; `None` for a new file.
+    pub base: Option<String>,
+}
+
+/// Why `accept`, `reject` or `save` did not run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {
     /// There is no such proposal.

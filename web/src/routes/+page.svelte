@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { Workspace } from '#lib/project/workspace.svelte.ts';
-	import { AiLink, localPage, parseFindings, type ProposalView } from '#lib/project/proposals.svelte.ts';
+	import { AiLink, localPage, parseFindings, servedStory, type ProposalView, type ServedStory } from '#lib/project/proposals.svelte.ts';
 	import ProposalCard from '#lib/design/molecules/ProposalCard.svelte';
 	import AiStatus from '#lib/design/molecules/AiStatus.svelte';
 	import { canLinkFolder } from '#lib/project/store.ts';
@@ -83,8 +83,15 @@
 	let mine = $state<StoryEntry[]>(myStories());
 	let storyName = $state(readStory());
 	let showNewStory = $state(false);
-	/** True for a story that the author made, false for a bundled example. */
-	const isMine = $derived(!(storyName in examples));
+	/** The story in the folder of `loremaster serve`, when this page comes from it. */
+	let served = $state.raw<ServedStory | null>(null);
+	const isServed = $derived(storyName === served?.id);
+	/** True for a story that the author made in this browser. */
+	const isMine = $derived(!isServed && !(storyName in examples));
+	const originLabel = $derived(isMine ? 'new story' : 'bundled example');
+	const resetLabel = $derived(
+		isMine ? 'Start this story again from one empty room' : `Go back to the bundled example “${storyName}”`
+	);
 
 	function readStory(): string {
 		try {
@@ -103,31 +110,66 @@
 
 	/** Make a new story from the dialog and open it. */
 	async function createStory({ title, idea }: { title: string; idea: string }) {
-		const entry = addStory(title, Object.keys(examples));
-		mine = myStories();
-		await openStory(entry.name);
+		// The server writes the same new story, then drafts the first rooms. The proposal shows when it is ready.
+		const problem = idea ? await ai.bootstrap(title, idea) : null;
+		// The new story is in the folder of the server now: work there, so that all changes are saved in it.
+		if (!idea || problem || !(await openServed())) {
+			const entry = addStory(title, Object.keys(examples));
+			mine = myStories();
+			await pickStory(entry.name);
+		}
 		// The start room promises a blinking cursor: keep the promise, the command prompt gets the focus.
 		await tick();
 		prompt?.focus();
-		if (!idea) return;
-		// The server writes the same new story, then drafts the first rooms. The proposal shows when it is ready.
-		const problem = await ai.bootstrap(title, idea);
 		if (problem) failure = problem;
+	}
+
+	/** Open a story that the author selected. This tab keeps it on a reload, also when `loremaster serve` has another story. */
+	async function pickStory(name: string) {
+		try {
+			sessionStorage.setItem(STORY_KEY, name);
+			localStorage.setItem(STORY_KEY, name);
+		} catch {
+			// Storage is not available: the choice lasts for this visit only.
+		}
+		await openStory(name);
+	}
+
+	/** Read the story of `loremaster serve` again and open it. False when there is none. */
+	async function openServed(): Promise<boolean> {
+		const story = await servedStory();
+		if (!story) return false;
+		served = story;
+		try {
+			sessionStorage.removeItem(STORY_KEY);
+		} catch {
+			// Storage is not available: there is no choice to forget.
+		}
+		await openStory(story.id);
+		return true;
+	}
+
+	/** The first story of the page: the choice in this tab, else the served story, else the last one. */
+	async function openFirst() {
+		let picked = false;
+		try {
+			picked = sessionStorage.getItem(STORY_KEY) === storyName;
+		} catch {
+			// Storage is not available: no choice in this tab.
+		}
+		if (picked) served = await servedStory();
+		else if (await openServed()) return;
+		await openStory(storyName);
 	}
 
 	/** Load a story and start a new session with it. */
 	async function openStory(name: string) {
 		storyName = name;
-		try {
-			localStorage.setItem(STORY_KEY, name);
-		} catch {
-			// Storage is not available: the choice lasts for this visit only.
-		}
 		failure = '';
 		exploration = null;
 		workspace = undefined;
 		try {
-			workspace = await Workspace.open(name, await bundledFiles(name));
+			workspace = name === served?.id ? await Workspace.openServed(served) : await Workspace.open(name, await bundledFiles(name));
 		} catch (e) {
 			failure = String(e);
 		}
@@ -136,8 +178,10 @@
 
 	const audio = new AudioPlayer();
 	const hasAssets = $derived(!!workspace?.project.files.some((f) => f.path.startsWith('assets/')));
-	const image = (cue?: MediaCue) => (cue ? { src: assetUrl(storyName, cue.file), alt: cue.caption ?? '' } : null);
-	const soundUrl = (cue?: MediaCue) => (cue && settings.sound ? assetUrl(storyName, cue.file) : null);
+	const mediaUrl = (file: string) =>
+		isServed ? `${location.origin}/api/story/media/${file.split('/').map(encodeURIComponent).join('/')}` : assetUrl(storyName, file);
+	const image = (cue?: MediaCue) => (cue ? { src: mediaUrl(cue.file), alt: cue.caption ?? '' } : null);
+	const soundUrl = (cue?: MediaCue) => (cue && settings.sound ? mediaUrl(cue.file) : null);
 	$effect(() => {
 		audio.volume('music', settings.musicVolume / 100);
 		audio.volume('ambience', settings.ambienceVolume / 100);
@@ -183,14 +227,17 @@
 		const p = workspace?.project;
 		if (!p) return '';
 		switch (p.storage) {
+			case 'server':
+				if (p.saveProblem) return `not saved: ${p.saveProblem}`;
+				return p.syncProblem ?? 'saved to the story folder';
 			case 'folder':
 				return `saved to folder “${p.folderName}”`;
 			case 'folder-locked':
 				return 'folder needs access';
 			case 'browser':
-				return p.edited ? 'edited, saved in browser' : isMine ? 'new story' : 'bundled example';
+				return p.edited ? 'edited, saved in browser' : originLabel;
 			default:
-				return p.edited ? 'edited, not saved' : isMine ? 'new story' : 'bundled example';
+				return p.edited ? 'edited, not saved' : originLabel;
 		}
 	});
 	let showSettings = $state(false);
@@ -453,11 +500,12 @@
 		const ws = workspace;
 		const reachable = ai.reachable;
 		const files = ws?.project.files;
-		if (!ws || !reachable || !files) return;
+		// The AI and the editor use the same folder for the served story.
+		if (!ws || !reachable || !files || isServed) return;
 		const syncTimer = setTimeout(() => void ai.compare(files, ws.project.editedPaths()), 800);
 		return () => clearTimeout(syncTimer);
 	});
-	const aiDiffers = $derived(ai.reachable && ai.sync !== null && !ai.sync.same);
+	const aiDiffers = $derived(!isServed && ai.reachable && ai.sync !== null && !ai.sync.same);
 
 	/** Start an AI job from the current game. The job plays from the state of the editor. */
 	async function aiJob(task: string, args: Record<string, unknown>) {
@@ -706,7 +754,8 @@
 		if (!ws) return [];
 		const p = ws.project;
 		const items: MenuItem[] = [];
-		if (canLinkFolder()) {
+		// The served story is on disk already.
+		if (canLinkFolder() && p.storage !== 'server') {
 			if (p.storage === 'folder-locked')
 				items.push({ id: 'files-reconnect', group: 'Files', label: `Give access to the folder “${p.folderName}” again`, run: () => fileAction(() => ws.reconnect()) });
 			if (p.storage === 'folder')
@@ -714,19 +763,23 @@
 			else items.push({ id: 'files-link', group: 'Files', label: 'Open a story folder on disk', run: () => fileAction(() => ws.linkFolder()) });
 		}
 		items.push({ id: 'files-export', group: 'Files', label: 'Export the story as a zip file', run: () => exportZip(ws) });
-		items.push({ id: 'files-import', group: 'Files', label: 'Import a story from a zip file', run: () => zipInput?.click() });
+		// An import replaces the story: not in the folder of the author, where nothing brings the old files back.
+		if (p.storage !== 'server')
+			items.push({ id: 'files-import', group: 'Files', label: 'Import a story from a zip file', run: () => zipInput?.click() });
 		if (p.edited || p.storage === 'folder')
 			items.push({
 				id: 'files-reset',
 				group: 'Files',
-				label: isMine ? 'Start this story again from one empty room' : `Go back to the bundled example “${p.name}”`,
+				label: resetLabel,
 				run: () => fileAction(() => ws.reset())
 			});
 		items.push({ id: 'story-new', group: 'Stories', label: 'New story…', run: () => (showNewStory = true) });
+		if (served && !isServed)
+			items.push({ id: 'story-served', group: 'Stories', label: 'Open the story of loremaster serve', run: () => fileAction(openServed) });
 		for (const s of mine.filter((s) => s.name !== storyName))
-			items.push({ id: `story-${s.name}`, group: 'Stories', label: `Open my story “${s.title}”`, run: () => openStory(s.name) });
+			items.push({ id: `story-${s.name}`, group: 'Stories', label: `Open my story “${s.title}”`, run: () => pickStory(s.name) });
 		for (const name of Object.keys(examples).filter((n) => n !== storyName))
-			items.push({ id: `story-${name}`, group: 'Examples', label: `Open the example “${name}”`, run: () => openStory(name) });
+			items.push({ id: `story-${name}`, group: 'Examples', label: `Open the example “${name}”`, run: () => pickStory(name) });
 		return items;
 	});
 
@@ -1211,6 +1264,15 @@
 	}
 	let hidden = $state(false);
 
+	// Follow the folder of `loremaster serve`. Not while a text field is open: the text that it edits must not move below it.
+	$effect(() => {
+		const ws = workspace;
+		if (!ws || !isServed || hidden || writingAt || (writing && session?.talkView)) return;
+		// shortcut: reads all files each time; use GET /story/events when stories get large
+		const syncTimer = setInterval(() => void ws.sync(), 2000);
+		return () => clearInterval(syncTimer);
+	});
+
 	// On ultrawide screens the map has its own column on the left.
 	let ultrawide = $state(false);
 
@@ -1344,7 +1406,7 @@
 	}
 
 	onMount(() => {
-		openStory(storyName);
+		void openFirst();
 		ai.start();
 		// Same query as --bp-ultrawide in PlayerLayout.
 		const wide = window.matchMedia('(min-width: 2200px) and (min-aspect-ratio: 21/9)');
@@ -1408,7 +1470,7 @@
 		jobs={aiJobs}
 		differ={aiDiffers ? (ai.sync?.differ ?? []) : null}
 		oncancel={(id) => ai.cancelJob(id)}
-		onlink={canLinkFolder() ? () => fileAction(() => workspace!.linkFolder()) : undefined}
+		onlink={canLinkFolder() && !isServed ? () => fileAction(() => workspace!.linkFolder()) : undefined}
 		onproposals={inAtlas
 			? undefined
 			: () => {
@@ -1759,7 +1821,7 @@
 			<AppHeader
 				title={s.bench.title}
 				saved={sandbox ? 'sandbox · nothing is saved' : aiDiffers ? `${storageLabel} · AI sees other files` : storageLabel}
-				savedState={workspace?.project.storage === 'folder-locked' || aiDiffers ? 'attention' : 'ok'}
+				savedState={workspace?.project.storage === 'folder-locked' || workspace?.project.saveProblem || workspace?.project.syncProblem || aiDiffers ? 'attention' : 'ok'}
 				{projectItems}
 				mode={writing ? 'write' : 'play'}
 				onmode={sandbox
@@ -2028,7 +2090,7 @@
 				<div class="actions">
 					<Button onclick={() => exportZip(ws)}>Export the changed files as a zip</Button>
 					<Button variant="primary" onclick={() => fileAction(() => ws.reset())}
-						>{isMine ? 'Start this story again from one empty room' : 'Go back to the bundled example'}</Button
+						>{resetLabel}</Button
 					>
 				</div>
 			{/if}

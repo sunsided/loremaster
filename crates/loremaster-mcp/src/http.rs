@@ -13,6 +13,9 @@
 //! | `GET /jobs`, `GET /jobs/<id>` | The jobs, with status, progress events, result and proposals. |
 //! | `POST /jobs/<id>/cancel` | Stop a running job. |
 //! | `POST /bootstrap` | Start a new story from an idea: `{ "title": "...", "idea": "...", "rooms": 3 }`. Writes the new story, then starts a `seed_story` job. 409 when the folder has a story. |
+//! | `GET /story` | The served story: `{ "id": "served-...", "files": [{ "path", "text" }] }`. The `id` is the same for each start on the same folder. The editor opens this story first. |
+//! | `POST /story/files` | Save edits into the folder: `{ "id": "served-...", "changes": [{ "path", "text", "base" }] }`. `text: null` removes the file; `base` is the text before the edit, `null` for a new file. 409 when a file on disk is not `base`, or when `id` is another story; then nothing is written. |
+//! | `GET /story/media/<path>` | An image or a sound of the story, for example `/story/media/assets/bell.wav`. |
 //! | `GET /story/events` | Server-Sent Events for live reload: an event `files` with all story files (`[{ "path", "text" }]`) at the start and after each change, or `story-error` (`{ "error": "..." }`) when the folder cannot be read. At most 8 streams at once; more get 503. |
 //! | `GET /health` | `{ "loremaster": "<version>", "ui": true }`. The editor uses it to find the server. |
 //!
@@ -25,8 +28,8 @@
 //! `Content-Type: application/json`, which makes a browser ask first (CORS preflight).
 
 use crate::jobs::{Agent, Jobs};
-use crate::{Refusal, Server};
-use loremaster_tools::{render_prompt, render_prompt_with_context};
+use crate::{FileEdit, Refusal, Server};
+use loremaster_tools::{render_prompt, render_prompt_with_context, sha256};
 use serde_json::{Value, json};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -168,6 +171,23 @@ fn handle(server: &mut Server, jobs: &mut Jobs, allowed: &[String], mut request:
     }
     let response = match (is_post, parts.as_slice()) {
         (false, ["health"]) => ok(json!({ "loremaster": env!("CARGO_PKG_VERSION"), "ui": HAS_UI })),
+        (false, ["story"]) => match crate::read_sorted(server.root()) {
+            Ok(files) => ok(json!({ "id": story_id(server.root()), "files": files })),
+            Err(e) => error(500, &e.to_string()),
+        },
+        (true, ["story", "files"]) => match save_story(server, &body) {
+            Ok(()) => ok(json!({ "saved": true })),
+            Err(r) => r,
+        },
+        (false, ["story", "media", file @ ..]) => match media(server.root(), &file.join("/")) {
+            Some((bytes, kind)) => Response::from_data(bytes)
+                .with_header(h("Content-Type", kind))
+                .with_header(h("X-Content-Type-Options", "nosniff"))
+                .with_header(h("Cache-Control", "no-cache"))
+                // An SVG opened as a page must not run scripts with the rights of the editor.
+                .with_header(h("Content-Security-Policy", "sandbox")),
+            None => error(404, "Not found."),
+        },
         (true, ["mcp"]) => match server.handle_line(&body) {
             Some(reply) => ok(reply),
             None => Response::from_data(Vec::new()).with_status_code(202),
@@ -231,6 +251,66 @@ fn handle(server: &mut Server, jobs: &mut Jobs, allowed: &[String], mut request:
         _ => error(404, "Not found."),
     };
     let _ = request.respond(cors(response));
+}
+
+/// A name for the story in `root`. The editor keeps a working copy under it, and
+/// all folders share one browser origin, so it must differ for each folder.
+fn story_id(root: &Path) -> String {
+    let full = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    format!("served-{:.16}", sha256(&full.to_string_lossy()))
+}
+
+/// `POST /story/files`: save edits, only into the story that the editor has open.
+fn save_story(server: &mut Server, body: &str) -> Result<(), Response<io::Cursor<Vec<u8>>>> {
+    #[derive(serde::Deserialize)]
+    struct Save {
+        id: String,
+        changes: Vec<FileEdit>,
+    }
+    let save: Save =
+        serde_json::from_str(body).map_err(|e| error(400, &format!("Bad request: {e}")))?;
+    if save.id != story_id(server.root()) {
+        return Err(error(
+            409,
+            "loremaster serve has another story now. Reload the page.",
+        ));
+    }
+    server.save(&save.changes).map_err(|e| refused(&e))
+}
+
+/// A media file of the story, with its content type. `path` is as in the URL.
+fn media(root: &Path, path: &str) -> Option<(Vec<u8>, &'static str)> {
+    let path = percent_decode(path)?;
+    let kind = match Path::new(&path)
+        .extension()?
+        .to_str()?
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "wav" => "audio/wav",
+        "ogg" => "audio/ogg",
+        "mp3" => "audio/mpeg",
+        _ => return None,
+    };
+    if !loremaster_project::safe_asset_path(&path) {
+        return None;
+    }
+    Some((std::fs::read(root.join(path)).ok()?, kind))
+}
+
+/// `a%20b` gives `a b`. None for a bad escape or text that is not UTF-8.
+fn percent_decode(text: &str) -> Option<String> {
+    let mut parts = text.split('%');
+    let mut out = parts.next()?.as_bytes().to_vec();
+    for part in parts {
+        out.push(u8::from_str_radix(part.get(..2)?, 16).ok()?);
+        out.extend_from_slice(&part.as_bytes()[2..]);
+    }
+    String::from_utf8(out).ok()
 }
 
 /// How often a `GET /story/events` stream reads the project folder.
@@ -515,6 +595,22 @@ mod tests {
             serde_json::from_str(&next_event(&mut lines, "files")).unwrap();
         assert!(first.iter().any(|f| f.path == "story.yaml"), "{first:?}");
 
+        // The editor reads the same files in one request.
+        let mut story = std::net::TcpStream::connect(addr).unwrap();
+        write!(
+            story,
+            "GET /api/story HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut reply = String::new();
+        std::io::Read::read_to_string(&mut story, &mut reply).unwrap();
+        assert!(reply.contains(&super::story_id(&dir)), "{reply}");
+        assert!(reply.contains("story.yaml"), "{reply}");
+        assert_ne!(
+            super::story_id(&dir),
+            super::story_id(&std::env::temp_dir())
+        );
+
         // The other endpoints still answer while the stream is open.
         let mut health = std::net::TcpStream::connect(addr).unwrap();
         write!(
@@ -543,6 +639,61 @@ mod tests {
         std::io::Read::read_to_string(&mut foreign, &mut reply).unwrap();
         assert!(reply.starts_with("HTTP/1.1 403"), "{reply}");
         assert!(!reply.contains("text/event-stream"), "{reply}");
+    }
+
+    #[test]
+    fn save_writes_only_story_files_that_did_not_change() {
+        let dir = std::env::temp_dir().join(format!("loremaster-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("assets")).unwrap();
+        std::fs::write(dir.join("story.yaml"), "one\n").unwrap();
+        std::fs::write(dir.join("assets/a b.svg"), "<svg/>").unwrap();
+        let mut server = Server::new(dir.clone()).unwrap();
+        let id = super::story_id(&dir);
+        let mut save = |id: &str, changes: serde_json::Value| {
+            let body = serde_json::json!({ "id": id, "changes": changes }).to_string();
+            super::save_story(&mut server, &body)
+                .map_err(|r| r.status_code().0)
+                .err()
+        };
+        let read = |f: &str| std::fs::read_to_string(dir.join(f)).ok();
+        use serde_json::json;
+
+        let edit = json!([
+            { "path": "story.yaml", "text": "two\n", "base": "one\n" },
+            { "path": "rooms/new.yaml", "text": "x\n", "base": null },
+        ]);
+        assert_eq!(save("served-other", edit.clone()), Some(409));
+        assert_eq!(read("story.yaml").as_deref(), Some("one\n"));
+        assert_eq!(save(&id, edit), None);
+        assert_eq!(read("story.yaml").as_deref(), Some("two\n"));
+        assert_eq!(read("rooms/new.yaml").as_deref(), Some("x\n"));
+
+        // One stale file refuses all changes.
+        let stale = json!([
+            { "path": "rooms/new.yaml", "text": "y\n", "base": "x\n" },
+            { "path": "story.yaml", "text": "three\n", "base": "one\n" },
+        ]);
+        assert_eq!(save(&id, stale), Some(409));
+        assert_eq!(read("rooms/new.yaml").as_deref(), Some("x\n"));
+
+        // No `text` is a bad request, not a removal.
+        let missing = json!([{ "path": "story.yaml", "base": "two\n" }]);
+        assert_eq!(save(&id, missing), Some(400));
+        for path in ["../out.yaml", "/tmp/out.yaml", "assets/a b.svg", "build.rs"] {
+            let bad = json!([{ "path": path, "text": "x", "base": null }]);
+            assert_eq!(save(&id, bad), Some(409), "{path}");
+        }
+        let remove = json!([{ "path": "rooms/new.yaml", "text": null, "base": "x\n" }]);
+        assert_eq!(save(&id, remove), None);
+        assert_eq!(read("rooms/new.yaml"), None);
+
+        let media = |p: &str| super::media(&dir, p).map(|(_, kind)| kind);
+        assert_eq!(media("assets/a%20b.svg"), Some("image/svg+xml"));
+        assert_eq!(media("assets/%2e%2e/%2e%2e/x.svg"), None);
+        assert_eq!(media("story.yaml"), None);
+        assert_eq!(media("assets/a%2"), None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

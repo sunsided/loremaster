@@ -2,7 +2,8 @@
 
 import { ProjectError, Workbench, type Diagnostic, type SourceFile } from '#lib/engine/index.ts';
 import { Session } from '#lib/player/session.svelte.ts';
-import { Project } from './project.svelte.ts';
+import { Project, same } from './project.svelte.ts';
+import { saveServed, servedStory, type ServedStory } from './proposals.svelte.ts';
 import { fromZip } from './store.ts';
 
 /** The files with some files changed, added or removed (`text: null`). */
@@ -18,6 +19,9 @@ export class Workspace {
 	/** Problems of the files that the game could not build. The game keeps the last good build. */
 	problems = $state<Diagnostic[]>([]);
 
+	/** The last change or sync. The next one waits for it, so that a sync never brings back the files from before a save. */
+	#last: Promise<unknown> = Promise.resolve();
+
 	private constructor(project: Project) {
 		this.project = project;
 	}
@@ -27,6 +31,42 @@ export class Workspace {
 		const ws = new Workspace(await Project.open(name, bundled));
 		await ws.#start(ws.project.files);
 		return ws;
+	}
+
+	/** Open the story of `loremaster serve`. Changes go into its folder. */
+	static async openServed(story: ServedStory): Promise<Workspace> {
+		const ws = new Workspace(Project.served(story.id, story.files));
+		await ws.#start(ws.project.files);
+		return ws;
+	}
+
+	#serial<T>(run: () => Promise<T>): Promise<T> {
+		const next = this.#last.then(run);
+		this.#last = next.catch(() => undefined);
+		return next;
+	}
+
+	/** Follow the folder of `loremaster serve`: other programs can change it. The game goes on in the new files. */
+	sync(): Promise<void> {
+		return this.#serial(async () => {
+			const p = this.project;
+			const story = await servedStory();
+			if (!story) p.syncProblem = 'loremaster serve does not answer';
+			else if (story.id !== p.name) p.syncProblem = 'loremaster serve has another story now, reload the page';
+			else if (same(story.files, p.files)) p.syncProblem = null;
+			else {
+				const game = await this.#build(story.files);
+				if (!game) {
+					p.syncProblem = `problem on disk: ${this.problems[0]?.file ?? ''} ${this.problems[0]?.message ?? ''}`;
+					return;
+				}
+				p.files = story.files;
+				p.syncProblem = null;
+				this.#adopt(game);
+				if (this.session) this.session.carryOver(game);
+				else this.session = new Session(game);
+			}
+		});
 	}
 
 	/** Build the files and start a new game. Keeps the old game when the files have errors. */
@@ -69,9 +109,21 @@ export class Workspace {
 	 * Change or add several files at once, for example a new room and the exit to it.
 	 * A change with `text: null` removes the file.
 	 */
-	async changeMany(changes: { path: string; text: string | null }[]): Promise<Diagnostic[] | null> {
+	changeMany(changes: { path: string; text: string | null }[]): Promise<Diagnostic[] | null> {
+		return this.#serial(() => this.#changeMany(changes));
+	}
+
+	async #changeMany(changes: { path: string; text: string | null }[]): Promise<Diagnostic[] | null> {
 		const game = await this.#build(applyChanges(this.project.files, changes));
 		if (!game) return this.problems;
+		if (this.project.storage === 'server') {
+			const problem = await saveServed(
+				this.project.name,
+				changes.map((c) => ({ ...c, base: this.project.file(c.path)?.text ?? null }))
+			);
+			this.project.saveProblem = problem;
+			if (problem) return [{ severity: 'error', file: changes[0].path, at: '', message: `Not saved: ${problem}`, line: null, column: null }];
+		}
 		for (const c of changes) {
 			if (c.text === null) await this.project.remove(c.path);
 			else await this.project.write(c.path, c.text);
